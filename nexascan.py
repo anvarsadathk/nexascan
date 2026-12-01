@@ -8,7 +8,13 @@ every host it touches, and writes console + JSON + HTML reports.
 
 Modules: subdomains (CT logs) · DNS + AXFR · subdomain takeover ·
 port scan · security headers · CORS · JS secrets/endpoints · reflected
-parameters.
+parameters · SQLi · open redirect · TLS · cookies · HTTP methods ·
+GraphQL introspection · SSRF / path-traversal leads · JWT · robots/security.txt ·
+auth-enforcement diff.
+
+v2.0: threaded + rate-limited scanning, authenticated scans (--cookie /
+--header, sent only to in-scope hosts), SARIF + Markdown output, CI exit
+codes (--fail-on). Redirects are only followed while they stay in scope.
 
 It is a DETECTION tool: it surfaces findings and candidate issues. It does
 not exploit, weaponize, or persist anything.
@@ -18,6 +24,7 @@ Authorized testing only. Every active module hard-aborts out of scope.
 """
 import argparse
 import asyncio
+import base64
 import concurrent.futures as cf
 import html
 import json
@@ -25,6 +32,7 @@ import re
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -37,7 +45,7 @@ try:
 except ImportError:
     HAVE_DNS = False
 
-VERSION = "1.1.0"
+VERSION = "2.0.0"
 UA = f"nexascan/{VERSION}"
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 
@@ -67,6 +75,14 @@ OWASP_MAP = {
     "tech-disclosure": "A06",
     "login-exposed": "A07",
     "missing-sri": "A08",
+    # v1 fix: this type was emitted as "subdomain-takeover" but mapped as "takeover"
+    "subdomain-takeover": "A05",
+    # v2.0 additions
+    "graphql-introspection": "A05", "graphql-ide": "A05",
+    "robots-disclosure": "A05",
+    "ssrf-lead": "A10",
+    "path-traversal": "A01", "auth-not-enforced": "A01",
+    "jwt-alg-none": "A02", "jwt-no-expiry": "A07", "jwt-found": "A07",
 }
 
 
@@ -130,26 +146,98 @@ _NOREDIR_OPENER = urllib.request.build_opener(
     _NoRedirect, urllib.request.HTTPSHandler(context=_ctx()))
 
 
-def http_get(url, timeout=12, headers=None, allow_redirects=True):
-    h = {"User-Agent": UA}
-    if headers:
-        h.update(headers)
-    req = urllib.request.Request(url, headers=h)
-    try:
-        if allow_redirects:
-            r = urllib.request.urlopen(req, timeout=timeout, context=_ctx())
-        else:
-            r = _NOREDIR_OPENER.open(req, timeout=timeout)
-        with r:
-            return r.status, dict(r.headers), r.read(200000).decode("utf-8", "replace")
-    except urllib.error.HTTPError as e:
-        # a 3xx with redirects disabled lands here — headers carry Location
+class Config:
+    """Process-wide scan settings. Set once in main(); read by every request."""
+    scope = None          # Scope: every non-passive request is checked against it
+    threads = 15          # worker count for module-internal thread pools
+    rate = 0.0            # max requests/sec across ALL threads (0 = unlimited)
+    auth_headers = {}     # credentials; attached ONLY to in-scope hosts
+    blocked = 0           # out-of-scope redirect hops refused
+
+
+CFG = Config()
+_rate_lock = threading.Lock()
+_next_slot = [0.0]
+MAX_REDIRECTS = 5
+
+
+def _throttle():
+    if CFG.rate <= 0:
+        return
+    with _rate_lock:
+        now = time.monotonic()
+        wait = _next_slot[0] - now
+        _next_slot[0] = max(now, _next_slot[0]) + 1.0 / CFG.rate
+    if wait > 0:
+        time.sleep(wait)
+
+
+def _hdrs(msg):
+    """Header dict that keeps repeated headers (e.g. Set-Cookie) joined by \\n."""
+    out = {}
+    if msg is None:
+        return out
+    for k, v in msg.items():
+        out[k] = out[k] + "\n" + v if k in out else v
+    return out
+
+
+def http_request(url, method="GET", data=None, headers=None, timeout=12,
+                 allow_redirects=True, passive=False, use_auth=True):
+    """The single choke point for every HTTP request nexascan makes.
+
+    * active requests (default) must target an in-scope host, else OutOfScope
+    * redirects are followed manually, and ONLY while the next hop is in scope
+    * auth headers/cookies are attached ONLY to in-scope hosts, never to
+      third-party passive sources (CT logs)
+    * only http/https URLs are ever requested
+    * a global --rate-limit is applied across all threads
+    """
+    hops = 0
+    while True:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return None, {}, ""
+        if not passive and CFG.scope is not None:
+            CFG.scope.require(parsed.hostname or "")
+        h = {"User-Agent": UA}
+        if use_auth and not passive and CFG.auth_headers:
+            h.update(CFG.auth_headers)
+        if headers:
+            h.update(headers)
+        _throttle()
+        req = urllib.request.Request(url, data=data, headers=h, method=method)
         try:
-            return e.code, dict(e.headers), e.read(200000).decode("utf-8", "replace")
+            with _NOREDIR_OPENER.open(req, timeout=timeout) as r:
+                status, hdrs = r.status, _hdrs(r.headers)
+                body = r.read(200000).decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            # 3xx (we never auto-follow) and 4xx/5xx land here; headers carry Location
+            try:
+                body = e.read(200000).decode("utf-8", "replace")
+            except Exception:
+                body = ""
+            status, hdrs = e.code, _hdrs(getattr(e, "headers", None))
         except Exception:
-            return e.code, dict(getattr(e, "headers", {}) or {}), ""
-    except Exception:
-        return None, {}, ""
+            return None, {}, ""
+        if allow_redirects and status in (301, 302, 303, 307, 308) and hops < MAX_REDIRECTS:
+            loc = {k.lower(): v for k, v in hdrs.items()}.get("location")
+            if loc:
+                nxt = urllib.parse.urljoin(url, loc)
+                nhost = urllib.parse.urlparse(nxt).hostname or ""
+                if passive or CFG.scope is None or CFG.scope.allows(nhost):
+                    url, hops = nxt, hops + 1
+                    if status == 303 or (status in (301, 302) and method == "POST"):
+                        method, data = "GET", None
+                    continue
+                CFG.blocked += 1   # out-of-scope hop: hand back the 3xx, do not follow
+        return status, hdrs, body
+
+
+def http_get(url, timeout=12, headers=None, allow_redirects=True,
+             passive=False, use_auth=True):
+    return http_request(url, "GET", None, headers, timeout, allow_redirects,
+                        passive, use_auth)
 
 
 # --------------------------------------------------------------------------- #
@@ -172,7 +260,8 @@ def mod_subdomains(domain, scope, log):
     crt = f"https://crt.sh/?q=%25.{urllib.parse.quote(domain)}&output=json"
     for attempt in range(1, 4):
         log("subdomains", f"crt.sh attempt {attempt}/3")
-        status, _, body = http_get(crt, timeout=40, headers={"User-Agent": browser_ua})
+        status, _, body = http_get(crt, timeout=40, headers={"User-Agent": browser_ua},
+                                   passive=True)
         body = (body or "").strip()
         if not body:
             time.sleep(2 * attempt)
@@ -204,7 +293,8 @@ def mod_subdomains(domain, scope, log):
         log("subdomains", "crt.sh empty — trying certspotter")
         cs = (f"https://api.certspotter.com/v1/issuances?domain={urllib.parse.quote(domain)}"
               "&include_subdomains=true&expand=dns_names")
-        _, _, body = http_get(cs, timeout=30, headers={"User-Agent": browser_ua})
+        _, _, body = http_get(cs, timeout=30, headers={"User-Agent": browser_ua},
+                              passive=True)
         try:
             for entry in json.loads(body or "[]"):
                 for name in entry.get("dns_names", []):
@@ -290,7 +380,7 @@ def mod_takeover(hosts, scope, log):
                 break
         return None
 
-    with cf.ThreadPoolExecutor(max_workers=20) as ex:
+    with cf.ThreadPoolExecutor(max_workers=CFG.threads) as ex:
         for res in ex.map(check, hosts):
             if res:
                 findings.append(res)
@@ -463,7 +553,7 @@ def mod_reflected(urls, scope, log):
                             "detail": f"param '{k}' reflected; raw: {''.join(raw) or 'encoded'}"})
         return out
 
-    with cf.ThreadPoolExecutor(max_workers=10) as ex:
+    with cf.ThreadPoolExecutor(max_workers=CFG.threads) as ex:
         for res in ex.map(test, targets):
             findings.extend(res)
     return findings
@@ -551,7 +641,7 @@ def mod_sensitive_files(base_url, scope, log):
                         "detail": f"exposed sensitive file ({path})"}
         return None
 
-    with cf.ThreadPoolExecutor(max_workers=15) as ex:
+    with cf.ThreadPoolExecutor(max_workers=CFG.threads) as ex:
         for res in ex.map(probe, SENSITIVE_PATHS.items()):
             if res:
                 findings.append(res)
@@ -596,7 +686,7 @@ def mod_sqli(urls, scope, log):
                     break
         return out
 
-    with cf.ThreadPoolExecutor(max_workers=8) as ex:
+    with cf.ThreadPoolExecutor(max_workers=CFG.threads) as ex:
         for res in ex.map(test, targets):
             findings.extend(res)
     if findings:
@@ -636,30 +726,28 @@ def mod_open_redirect(urls, scope, log):
                             "detail": f"param '{k}' redirects to attacker-controlled URL"})
         return out
 
-    with cf.ThreadPoolExecutor(max_workers=8) as ex:
+    with cf.ThreadPoolExecutor(max_workers=CFG.threads) as ex:
         for res in ex.map(test, targets):
             findings.extend(res)
     return findings
 
 
 def mod_cookies(base_url, scope, log):
-    """A05 — Set-Cookie flag audit (HttpOnly / Secure / SameSite)."""
+    """A05 — Set-Cookie flag audit (HttpOnly / Secure / SameSite), every cookie."""
     host = urllib.parse.urlparse(base_url).hostname or ""
     scope.require(host)
     _, headers, _ = http_get(base_url)
     findings = []
-    # http.client folds multiple Set-Cookie; inspect the combined header
-    raw = headers.get("Set-Cookie") or ""
-    if not raw:
-        return findings
-    name = raw.split("=", 1)[0]
-    low = raw.lower()
-    missing = [flag for flag, tok in
-               (("HttpOnly", "httponly"), ("Secure", "secure"), ("SameSite", "samesite"))
-               if tok not in low]
-    if missing:
-        findings.append({"severity": "LOW", "type": "insecure-cookie", "target": base_url,
-                         "detail": f"cookie '{name}' missing: {', '.join(missing)}"})
+    lower = {k.lower(): v for k, v in headers.items()}
+    for line in filter(None, (lower.get("set-cookie") or "").split("\n")):
+        name = line.split("=", 1)[0]
+        low = line.lower()
+        missing = [flag for flag, tok in
+                   (("HttpOnly", "httponly"), ("Secure", "secure"), ("SameSite", "samesite"))
+                   if tok not in low]
+        if missing:
+            findings.append({"severity": "LOW", "type": "insecure-cookie", "target": base_url,
+                             "detail": f"cookie '{name}' missing: {', '.join(missing)}"})
     return findings
 
 
@@ -667,13 +755,11 @@ def mod_http_methods(base_url, scope, log):
     """A05 — dangerous HTTP methods enabled."""
     host = urllib.parse.urlparse(base_url).hostname or ""
     scope.require(host)
-    try:
-        req = urllib.request.Request(base_url, method="OPTIONS",
-                                     headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=10, context=_ctx()) as r:
-            allow = r.headers.get("Allow", "")
-    except Exception:
+    status, headers, _ = http_request(base_url, "OPTIONS", timeout=10,
+                                      allow_redirects=False)
+    if status is None:
         return []
+    allow = {k.lower(): v for k, v in headers.items()}.get("allow", "")
     dangerous = [m for m in ("PUT", "DELETE", "TRACE", "CONNECT", "PATCH")
                  if m in allow.upper()]
     if dangerous:
@@ -683,11 +769,308 @@ def mod_http_methods(base_url, scope, log):
 
 
 # --------------------------------------------------------------------------- #
+#  v2.0 modules (detection-only, scope-enforced via http_request)
+# --------------------------------------------------------------------------- #
+HREF_RX = re.compile(r'(?:href|action)=["\']([^"\'#\s]+)["\']', re.I)
+
+
+def _in_scope_params(urls, scope):
+    return [u for u in urls if "?" in u and "=" in u
+            and scope.allows(urllib.parse.urlparse(u).hostname or "")]
+
+
+def mod_crawl(base_url, scope, log, limit=40):
+    """Discover in-scope links from the landing page (one request). Parameterised
+    links feed the reflected/SQLi/redirect/SSRF/traversal modules; the rest feed
+    the auth-enforcement diff."""
+    scope.require(urllib.parse.urlparse(base_url).hostname or "")
+    _, _, body = http_get(base_url)
+    found = []
+    for href in HREF_RX.findall(body or ""):
+        u = urllib.parse.urljoin(base_url, href)
+        pu = urllib.parse.urlparse(u)
+        if (pu.scheme in ("http", "https") and scope.allows(pu.hostname or "")
+                and u not in found):
+            found.append(u)
+    log("crawl", f"{len(found)} in-scope link(s), "
+                 f"{sum(1 for u in found if '?' in u and '=' in u)} parameterised")
+    return found[:limit]
+
+
+GRAPHQL_PATHS = ["graphql", "api/graphql", "v1/graphql", "graphiql", "query"]
+GRAPHQL_PROBE = b'{"query":"{__schema{queryType{name}}}"}'
+
+
+def mod_graphql(base_url, scope, log):
+    """A05 — GraphQL introspection enabled / IDE exposed (read-only schema probe)."""
+    scope.require(urllib.parse.urlparse(base_url).hostname or "")
+    base = base_url if base_url.endswith("/") else base_url + "/"
+    log("graphql", f"probing {len(GRAPHQL_PATHS)} common endpoints")
+    findings = []
+    for path in GRAPHQL_PATHS:
+        url = urllib.parse.urljoin(base, path)
+        st, _, body = http_request(url, "POST", data=GRAPHQL_PROBE, timeout=10,
+                                   headers={"Content-Type": "application/json"})
+        if st == 200 and '"__schema"' in (body or ""):
+            findings.append({"severity": "MEDIUM", "type": "graphql-introspection",
+                             "target": url,
+                             "detail": "GraphQL introspection enabled (full schema readable)"})
+        st, _, body = http_get(url)
+        if st == 200 and re.search(r"graphiql|graphql playground|altair", body or "", re.I):
+            findings.append({"severity": "LOW", "type": "graphql-ide", "target": url,
+                             "detail": "GraphQL IDE exposed"})
+    if findings:
+        log("graphql", f"{len(findings)} finding(s)")
+    return findings
+
+
+SSRF_PARAMS = {"url", "uri", "dest", "destination", "redirect", "callback", "webhook",
+               "feed", "image", "img", "src", "source", "host", "domain", "proxy",
+               "fetch", "link", "site", "endpoint", "remote", "next_url"}
+
+
+def mod_ssrf_leads(urls, scope, log):
+    """A10 SSRF — passive, name-based leads. nexascan never sends internal-address
+    payloads; confirm with an out-of-band collaborator by hand."""
+    findings = []
+    for url in _in_scope_params(urls, scope):
+        for k, _ in urllib.parse.parse_qsl(urllib.parse.urlparse(url).query,
+                                           keep_blank_values=True):
+            if k.lower() in SSRF_PARAMS:
+                findings.append({
+                    "severity": "LOW", "type": "ssrf-lead", "target": url,
+                    "detail": f"param '{k}' looks like a server-side fetch parameter - "
+                              "test manually with an out-of-band collaborator"})
+    if findings:
+        log("ssrf", f"{len(findings)} lead(s)")
+    return findings
+
+
+TRAVERSAL_PARAMS = {"file", "filename", "path", "page", "template", "doc", "document",
+                    "include", "inc", "folder", "dir", "download", "load", "read",
+                    "lang", "resource"}
+TRAVERSAL_PAYLOADS = ["../../../../../../etc/passwd",
+                      "..%2f..%2f..%2f..%2f..%2f..%2fetc%2fpasswd",
+                      "....//....//....//....//....//etc/passwd",
+                      "..\\..\\..\\..\\..\\windows\\win.ini"]
+TRAVERSAL_SIGS = ("root:x:0:0", "root:*:0:0", "[extensions]", "for 16-bit app support")
+
+
+def mod_path_traversal(urls, scope, log):
+    """A01 — path traversal on file-like parameters. Read-only: checks the response
+    for an OS-file signature, stores no file content."""
+    targets = _in_scope_params(urls, scope)
+    if not targets:
+        return []
+
+    def test(url):
+        parsed = urllib.parse.urlparse(url)
+        params = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        out = []
+        for i, (k, _) in enumerate(params):
+            if k.lower() not in TRAVERSAL_PARAMS:
+                continue
+            _, _, base_body = http_get(url)
+            if any(sig in (base_body or "").lower() for sig in TRAVERSAL_SIGS):
+                continue   # signature already present without a payload -> not a signal
+            for payload in TRAVERSAL_PAYLOADS:
+                mut = list(params)
+                mut[i] = (k, payload)
+                turl = parsed._replace(
+                    query=urllib.parse.urlencode(mut, safe="/%")).geturl()
+                _, _, body = http_get(turl)
+                if any(sig in (body or "").lower() for sig in TRAVERSAL_SIGS):
+                    out.append({"severity": "HIGH", "type": "path-traversal",
+                                "target": url,
+                                "detail": f"param '{k}' returned an OS-file signature "
+                                          "with a traversal payload"})
+                    break
+        return out
+
+    log("traversal", f"testing file-like params on {len(targets)} URL(s)")
+    findings = []
+    with cf.ThreadPoolExecutor(max_workers=CFG.threads) as ex:
+        for res in ex.map(test, targets):
+            findings.extend(res)
+    if findings:
+        log("traversal", f"{len(findings)} candidate(s) (HIGH)")
+    return findings
+
+
+JWT_RX = re.compile(r"eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*")
+
+
+def _b64json(seg):
+    seg += "=" * (-len(seg) % 4)
+    return json.loads(base64.urlsafe_b64decode(seg))
+
+
+def mod_jwt(base_url, scope, log):
+    """A02/A07 — JWTs observed in responses/cookies: alg=none, no expiry.
+    Decodes only; never forges, replays or stores token values."""
+    scope.require(urllib.parse.urlparse(base_url).hostname or "")
+    _, headers, body = http_get(base_url)
+    blob = "\n".join(f"{k}: {v}" for k, v in headers.items()) + "\n" + (body or "")
+    findings, seen = [], set()
+    for tok in JWT_RX.findall(blob):
+        if tok in seen:
+            continue
+        seen.add(tok)
+        try:
+            hdr, pl = _b64json(tok.split(".")[0]), _b64json(tok.split(".")[1])
+        except Exception:
+            continue
+        alg = str(hdr.get("alg", "")).lower()
+        if alg == "none":
+            findings.append({"severity": "HIGH", "type": "jwt-alg-none", "target": base_url,
+                             "detail": "JWT with alg=none (unsigned token) observed"})
+        else:
+            findings.append({"severity": "INFO", "type": "jwt-found", "target": base_url,
+                             "detail": f"JWT observed (alg={alg or '?'}) - "
+                                       "review claims and test for weak secrets offline"})
+        if isinstance(pl, dict) and "exp" not in pl:
+            findings.append({"severity": "LOW", "type": "jwt-no-expiry", "target": base_url,
+                             "detail": "JWT has no 'exp' claim (never expires)"})
+    if findings:
+        log("jwt", f"{len(findings)} finding(s)")
+    return findings
+
+
+ROBOTS_SENSITIVE = ("admin", "backup", "internal", "private", "config", "secret",
+                    "staging", "debug", "phpmyadmin", "dump")
+
+
+def mod_wellknown(base_url, scope, log):
+    """robots.txt path disclosure + security.txt presence."""
+    scope.require(urllib.parse.urlparse(base_url).hostname or "")
+    base = base_url if base_url.endswith("/") else base_url + "/"
+    findings = []
+    st, _, body = http_get(urllib.parse.urljoin(base, "robots.txt"))
+    if st == 200 and body:
+        paths = [ln.split(":", 1)[1].strip() for ln in body.splitlines()
+                 if ln.lower().startswith("disallow:") and ":" in ln]
+        hits = [p for p in paths if any(w in p.lower() for w in ROBOTS_SENSITIVE)]
+        if hits:
+            findings.append({"severity": "LOW", "type": "robots-disclosure",
+                             "target": urllib.parse.urljoin(base, "robots.txt"),
+                             "detail": "robots.txt advertises sensitive-looking paths: "
+                                       + ", ".join(hits[:8])})
+    st, _, body = http_get(urllib.parse.urljoin(base, ".well-known/security.txt"))
+    if not (st == 200 and "contact:" in (body or "").lower()):
+        findings.append({"severity": "INFO", "type": "security-txt-missing",
+                         "target": base_url,
+                         "detail": "no /.well-known/security.txt (no published disclosure contact)"})
+    return findings
+
+
+PRIVATE_PATH_HINTS = ("account", "profile", "admin", "user", "settings", "dashboard",
+                      "order", "invoice", "billing", "private")
+PRIVATE_PATH_EXACT = ("me", "whoami")
+
+
+def _similar(a, b):
+    if a == b:
+        return True
+    return abs(len(a) - len(b)) <= 0.05 * max(len(a), len(b), 1) and a[:200] == b[:200]
+
+
+def mod_auth_diff(urls, scope, log):
+    """A01 — authenticated scans only. For private-looking paths, compare the
+    response WITH and WITHOUT the supplied credentials; identical content means
+    the endpoint is public or access control is missing."""
+    if not CFG.auth_headers:
+        return []
+    cands = []
+    for u in urls:
+        pu = urllib.parse.urlparse(u)
+        if not scope.allows(pu.hostname or ""):
+            continue
+        segs = [s for s in pu.path.lower().split("/") if s]
+        if any(s in PRIVATE_PATH_EXACT or s.startswith(PRIVATE_PATH_HINTS) for s in segs):
+            cands.append(u)
+    cands = sorted(set(cands))
+    if not cands:
+        return []
+    log("authdiff", f"comparing {len(cands)} private-looking URL(s) with/without credentials")
+
+    def test(u):
+        s1, _, b1 = http_get(u)
+        s2, _, b2 = http_get(u, use_auth=False)
+        if s1 == 200 and s2 == 200 and b1 and b2 and _similar(b1, b2):
+            return {"severity": "MEDIUM", "type": "auth-not-enforced", "target": u,
+                    "detail": "same content with and without credentials - "
+                              "verify this endpoint should require auth"}
+        return None
+
+    findings = []
+    with cf.ThreadPoolExecutor(max_workers=CFG.threads) as ex:
+        for res in ex.map(test, cands):
+            if res:
+                findings.append(res)
+    if findings:
+        log("authdiff", f"{len(findings)} candidate(s) (MEDIUM)")
+    return findings
+
+
+# --------------------------------------------------------------------------- #
 #  Reporting
 # --------------------------------------------------------------------------- #
 def write_json(findings, meta, path):
     with open(path, "w") as f:
         json.dump({"meta": meta, "findings": findings}, f, indent=2)
+
+
+SARIF_LEVEL = {"CRITICAL": "error", "HIGH": "error", "MEDIUM": "warning",
+               "LOW": "note", "INFO": "note"}
+
+
+def write_sarif(findings, meta, path):
+    """SARIF 2.1.0 — loads into GitHub code scanning and most CI viewers."""
+    rules, results = {}, []
+    for f in findings:
+        rid = f["type"]
+        owasp = OWASP_NAMES.get(f.get("owasp", "-"), "-")
+        rules.setdefault(rid, {"id": rid, "name": rid,
+                               "shortDescription": {"text": rid},
+                               "properties": {"owasp": owasp}})
+        results.append({
+            "ruleId": rid,
+            "level": SARIF_LEVEL.get(f["severity"], "note"),
+            "message": {"text": f"{f['detail']} [{f['severity']}, {owasp}]"},
+            "locations": [{"physicalLocation": {
+                "artifactLocation": {"uri": str(f["target"])}}}],
+            "properties": {"severity": f["severity"], "owasp": f.get("owasp", "-")},
+        })
+    doc = {"$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+           "version": "2.1.0",
+           "runs": [{"tool": {"driver": {
+               "name": "nexascan", "version": VERSION,
+               "informationUri": "https://github.com/anvarsadathk/nexascan",
+               "rules": list(rules.values())}},
+               "results": results}]}
+    with open(path, "w") as fh:
+        json.dump(doc, fh, indent=2)
+
+
+def write_markdown(findings, meta, path):
+    """Markdown report — paste into a ticket, PR comment or client doc."""
+    def esc(x):
+        return str(x).replace("|", "\\|").replace("\n", " ")
+    counts = {s: sum(1 for f in findings if f["severity"] == s) for s in SEVERITY_ORDER}
+    lines = [f"# nexascan report - {meta['target']}", "",
+             f"- Scope: {', '.join(meta['scope'])}",
+             f"- Started: {meta['started']}",
+             f"- Authenticated scan: {'yes' if meta.get('authenticated') else 'no'}",
+             f"- nexascan v{VERSION}", "",
+             "**Summary:** " + ", ".join(f"{s}={n}" for s, n in counts.items() if n), "",
+             "| Severity | OWASP | Type | Target | Detail |",
+             "|---|---|---|---|---|"]
+    for f in findings:
+        lines.append(f"| {f['severity']} | {esc(OWASP_NAMES.get(f.get('owasp', '-'), '-'))} "
+                     f"| {esc(f['type'])} | {esc(f['target'])} | {esc(f['detail'])} |")
+    lines += ["", "_Authorized testing only. Detection, not exploitation._", ""]
+    with open(path, "w") as fh:
+        fh.write("\n".join(lines))
 
 
 def write_html(findings, meta, path):
@@ -744,18 +1127,74 @@ Scope: {html.escape(', '.join(meta['scope']))} ·
 # --------------------------------------------------------------------------- #
 #  Orchestrator
 # --------------------------------------------------------------------------- #
+def dedupe(findings):
+    seen, out = set(), []
+    for f in findings:
+        key = (f["type"], str(f["target"]), str(f["detail"]))
+        if key not in seen:
+            seen.add(key)
+            out.append(f)
+    return out
+
+
+def _parse_auth(cookie, header_list):
+    """Build the auth header dict. Values are never logged or written to reports."""
+    auth = {}
+    if cookie:
+        auth["Cookie"] = cookie.replace("\r", "").replace("\n", "").strip()
+    for hv in header_list or []:
+        if ":" not in hv:
+            raise ValueError(f"--header must look like 'Name: value' (got {hv!r})")
+        name, val = hv.split(":", 1)
+        name, val = name.strip(), val.replace("\r", "").replace("\n", "").strip()
+        if not name or not re.match(r"^[A-Za-z0-9\-_]+$", name):
+            raise ValueError(f"invalid header name {name!r}")
+        auth[name] = val
+    return auth
+
+
+# per-host module set, run concurrently
+HOST_CHECKS = (mod_headers, mod_cors, mod_js_secrets, mod_sensitive_files, mod_cookies,
+               mod_http_methods, mod_graphql, mod_jwt, mod_wellknown)
+# URL-list module set, run concurrently
+URL_CHECKS = (mod_reflected, mod_sqli, mod_open_redirect, mod_ssrf_leads,
+              mod_path_traversal, mod_auth_diff)
+
+
 def main():
     p = argparse.ArgumentParser(
-        description="nexascan — master web recon & bug-finding scanner.",
+        description="nexascan - master web recon & bug-finding scanner.",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("target", help="domain or URL, e.g. example.com or https://example.com/")
+    p.add_argument("--version", action="version", version=f"nexascan {VERSION}")
     p.add_argument("--scope", help="comma-separated in-scope host suffixes "
                                    "(default: the target's registrable domain)")
     p.add_argument("--axfr", action="store_true", help="attempt DNS zone transfer")
     p.add_argument("--no-ports", action="store_true", help="skip port scan")
-    p.add_argument("--urls", help="file of parameterized URLs for reflected-param testing")
+    p.add_argument("--no-subdomains", action="store_true",
+                   help="skip CT subdomain / DNS / takeover recon (auto for IPs and localhost)")
+    p.add_argument("--no-crawl", action="store_true",
+                   help="do not discover links from the landing page")
+    p.add_argument("--all-hosts", action="store_true",
+                   help="also run the per-host checks on discovered live subdomains")
+    p.add_argument("--max-hosts", type=int, default=25,
+                   help="cap for --all-hosts (default 25)")
+    p.add_argument("--urls", help="file of URLs for the parameter / auth checks")
+    p.add_argument("--threads", type=int, default=15,
+                   help="worker threads per module (default 15)")
+    p.add_argument("--rate-limit", type=float, default=0.0, metavar="RPS",
+                   help="max requests/second across all threads (default: unlimited)")
+    p.add_argument("--cookie", help="Cookie header for authenticated scans "
+                                    "(sent only to in-scope hosts)")
+    p.add_argument("--header", action="append", metavar="'Name: value'",
+                   help="extra request header, repeatable "
+                        "(e.g. 'Authorization: Bearer ...'; in-scope hosts only)")
     p.add_argument("-o", "--output", default="nexascan-report",
                    help="output basename (writes .json and .html)")
+    p.add_argument("--sarif", action="store_true", help="also write <output>.sarif")
+    p.add_argument("--markdown", action="store_true", help="also write <output>.md")
+    p.add_argument("--fail-on", choices=["critical", "high", "medium", "low"],
+                   help="exit 1 if any finding is at or above this severity (for CI)")
     p.add_argument("-q", "--quiet", action="store_true")
     p.add_argument("--yes-authorized", action="store_true",
                    help="confirm you are authorized to test the target + scope")
@@ -767,57 +1206,72 @@ def main():
         print("[!] nexascan runs ACTIVE checks. Re-run with --yes-authorized to "
               "confirm the target and scope are authorized.", file=sys.stderr)
         sys.exit(2)
+    try:
+        auth = _parse_auth(args.cookie, args.header)
+    except ValueError as e:
+        print(f"[!] {e}", file=sys.stderr)
+        sys.exit(2)
 
     raw = args.target
     host = urllib.parse.urlparse(raw).hostname or raw.split("/")[0].split(":")[0]
-    domain = registrable(host)
+    is_ip = bool(re.match(r"^[0-9.]+$", host)) or ":" in host or host == "localhost"
+    domain = host if is_ip else registrable(host)
     base_url = raw if raw.startswith("http") else f"https://{host}/"
     scope = Scope(args.scope.split(",") if args.scope else [domain])
+    if not scope.allows(host):
+        print(f"[!] target host {host!r} is outside the declared scope "
+              f"{scope.suffixes} - aborting.", file=sys.stderr)
+        sys.exit(2)
+
+    CFG.scope, CFG.threads = scope, max(1, args.threads)
+    CFG.rate, CFG.auth_headers = max(0.0, args.rate_limit), auth
+
+    log_lock = threading.Lock()
 
     def log(mod, msg):
         if not args.quiet:
-            print(f"  [{mod:10}] {msg}", file=sys.stderr)
+            with log_lock:
+                print(f"  [{mod:10}] {msg}", file=sys.stderr)
 
     meta = {"target": raw, "domain": domain, "scope": scope.suffixes,
             "started": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-            "version": VERSION}
-    print(f"[*] nexascan target={raw}  scope={scope.suffixes}", file=sys.stderr)
+            "version": VERSION, "authenticated": bool(auth),
+            "threads": CFG.threads, "rate_limit": CFG.rate}
+    print(f"[*] nexascan target={raw}  scope={scope.suffixes}"
+          + ("  auth=on" if auth else ""), file=sys.stderr)
 
     findings = []
     t0 = time.time()
 
-    subs, sub_findings = mod_subdomains(domain, scope, log)
-    findings += sub_findings
-    live_hosts = [host] + [s for s in subs if s != host]
-
-    findings += mod_dns(domain, scope, args.axfr, log)
-    findings += mod_takeover(live_hosts[:60], scope, log)
-
-    if not args.no_ports:
+    def run(task):
+        fn, targs = task
         try:
-            findings += mod_ports(host, scope, log)
+            return fn(*targs)
         except OutOfScope as e:
-            log("ports", f"out of scope, skipped: {e}")
-
-    # URL-based (per-host) checks
-    for fn in (mod_headers, mod_cors, mod_js_secrets, mod_sensitive_files,
-               mod_cookies, mod_http_methods):
-        try:
-            findings += fn(base_url, scope, log)
-        except OutOfScope as e:
-            log(fn.__name__, f"out of scope: {e}")
+            log(fn.__name__, f"out of scope, skipped: {e}")
         except Exception as e:
             log(fn.__name__, f"error: {e}")
+        return []
 
-    # TLS (host-based)
-    try:
-        findings += mod_tls(host, scope, log)
-    except OutOfScope as e:
-        log("tls", f"out of scope: {e}")
-    except Exception as e:
-        log("tls", f"error: {e}")
+    def run_all(tasks):
+        out = []
+        with cf.ThreadPoolExecutor(max_workers=min(len(tasks) or 1, 8)) as ex:
+            for res in ex.map(run, tasks):   # map keeps task order -> stable reports
+                out.extend(res)
+        return out
 
-    # Parameter-based checks (reflected XSS, SQLi, open redirect)
+    # --- recon (domain targets only) ---
+    subs, live_hosts = [], [host]
+    if is_ip or args.no_subdomains:
+        log("recon", "IP/localhost or --no-subdomains: skipping CT subdomains, DNS, takeover")
+    else:
+        subs, sub_findings = mod_subdomains(domain, scope, log)
+        findings += sub_findings
+        live_hosts = [host] + [s for s in subs if s != host]
+        findings += mod_dns(domain, scope, args.axfr, log)
+        findings += mod_takeover(live_hosts[:60], scope, log)
+
+    # --- URL discovery for the parameter / auth checks ---
     urls = []
     if "?" in raw and "=" in raw:
         urls.append(raw)
@@ -827,14 +1281,41 @@ def main():
                 urls += [x.strip() for x in f if x.strip() and not x.startswith("#")]
         except Exception as e:
             log("urls", f"error reading list: {e}")
-    if urls:
-        for fn in (mod_reflected, mod_sqli, mod_open_redirect):
-            try:
-                findings += fn(urls, scope, log)
-            except Exception as e:
-                log(fn.__name__, f"error: {e}")
+    if not args.no_crawl:
+        try:
+            urls += [u for u in mod_crawl(base_url, scope, log) if u not in urls]
+        except OutOfScope as e:
+            log("crawl", f"out of scope: {e}")
+    urls = list(dict.fromkeys(urls))
 
-    # tag OWASP category + sort
+    # --- everything below runs concurrently ---
+    tasks = [(fn, (base_url, scope, log)) for fn in HOST_CHECKS]
+    tasks.append((mod_tls, (host, scope, log)))
+    if not args.no_ports:
+        tasks.append((mod_ports, (host, scope, log)))
+    if args.all_hosts and subs:
+        def live_url(h):
+            for scheme in ("https", "http"):
+                st, _, _ = http_get(f"{scheme}://{h}/", timeout=6)
+                if st:
+                    return f"{scheme}://{h}/"
+            return None
+        cand = [s for s in subs if s != host][:max(0, args.max_hosts)]
+        with cf.ThreadPoolExecutor(max_workers=CFG.threads) as ex:
+            live = [u for u in ex.map(live_url, cand) if u]
+        log("hosts", f"{len(live)}/{len(cand)} subdomains live - running per-host checks")
+        for u in live:
+            tasks += [(fn, (u, scope, log)) for fn in HOST_CHECKS]
+    if urls:
+        tasks += [(fn, (urls, scope, log)) for fn in URL_CHECKS]
+    findings += run_all(tasks)
+
+    if CFG.blocked:
+        log("scope", f"{CFG.blocked} out-of-scope redirect hop(s) refused (not followed)")
+        meta["out_of_scope_redirects_refused"] = CFG.blocked
+
+    # tag OWASP category, dedupe, sort
+    findings = dedupe(findings)
     for f in findings:
         f["owasp"] = owasp_for(f["type"])
     findings.sort(key=lambda f: SEVERITY_ORDER.get(f["severity"], 9))
@@ -855,9 +1336,22 @@ def main():
     if owasp_hit:
         print("OWASP: " + ", ".join(owasp_hit))
 
-    write_json(findings, meta, f"{args.output}.json")
-    write_html(findings, meta, f"{args.output}.html")
-    print(f"[+] Reports: {args.output}.json  {args.output}.html", file=sys.stderr)
+    out = [f"{args.output}.json", f"{args.output}.html"]
+    write_json(findings, meta, out[0])
+    write_html(findings, meta, out[1])
+    if args.sarif:
+        write_sarif(findings, meta, f"{args.output}.sarif")
+        out.append(f"{args.output}.sarif")
+    if args.markdown:
+        write_markdown(findings, meta, f"{args.output}.md")
+        out.append(f"{args.output}.md")
+    print("[+] Reports: " + "  ".join(out), file=sys.stderr)
+
+    if args.fail_on:
+        limit = SEVERITY_ORDER[args.fail_on.upper()]
+        if any(SEVERITY_ORDER.get(f["severity"], 9) <= limit for f in findings):
+            print(f"[!] --fail-on {args.fail_on}: matching findings present", file=sys.stderr)
+            sys.exit(1)
 
 
 if __name__ == "__main__":

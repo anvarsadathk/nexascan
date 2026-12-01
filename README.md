@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/core-stdlib--only-brightgreen">
   <img src="https://img.shields.io/badge/scope-enforced-red">
   <img src="https://img.shields.io/badge/OWASP-Top%2010-orange">
-  <img src="https://img.shields.io/badge/version-1.1.0-blueviolet">
+  <img src="https://img.shields.io/badge/version-2.0.0-blueviolet">
 </p>
 
 ---
@@ -23,6 +23,7 @@ Bug hunters and pentesters lose hours stitching together subdomain tools, port s
 - **Injection leads:** reflected-parameter (XSS candidate) analysis, error-based SQLi detection, open redirects.
 - **Scope enforced on every host:** each module checks every host against `--scope` and aborts anything out of scope. Active checks require an explicit `--yes-authorized`.
 - **Reports you can hand over:** console summary, JSON for automation, dark-themed HTML for sharing, all severity-ranked and OWASP-tagged.
+- **Authenticated, threaded, CI-ready (v2.0):** `--cookie` / `--header` scans, `--threads` and `--rate-limit`, SARIF + Markdown output, `--fail-on` exit codes.
 - **Stdlib-only core:** Python 3.8+, nothing to install for the main scan.
 
 > **Detection, not exploitation.** nexascan surfaces findings and candidate issues. It never weaponizes, exploits, or persists anything.
@@ -31,6 +32,15 @@ Bug hunters and pentesters lose hours stitching together subdomain tools, port s
   <img src="docs/demo.gif" alt="nexascan scanning a local intentionally-vulnerable lab server" width="800">
   <br><sub>Real run against a local intentionally-vulnerable lab server (<a href="docs/lab">docs/lab</a>).</sub>
 </p>
+
+## 🆕 What's new in v2.0
+
+- **Authenticated scans:** `--cookie` / `--header` (repeatable). Credentials are attached **only to in-scope hosts**, are never sent to third-party passive sources, and never appear in any report. A with/without-credentials diff flags private-looking endpoints that return the same content to everyone (A01).
+- **Scope-safe redirects:** every request goes through one choke point. Redirects are followed **only while the next hop stays in scope**; an out-of-scope hop is refused and counted. Covered by `tests/`.
+- **Faster:** per-host and per-URL modules run concurrently (`--threads`), with a global `--rate-limit` so a scan can be fast *and* polite. `--all-hosts` runs the per-host checks on discovered live subdomains.
+- **6 new checks:** GraphQL introspection, path traversal, SSRF-parameter leads, JWT analysis (`alg=none`, no expiry), `robots.txt` / `security.txt`, auth-enforcement diff. Plus automatic link discovery from the landing page (`--no-crawl` to disable).
+- **CI + reporting:** `--sarif` (GitHub code scanning), `--markdown`, `--fail-on <severity>` exit code, `--version`.
+- **Fixes:** IP/localhost targets skip CT/DNS recon instead of querying garbage domains; takeover findings are now OWASP-tagged; every `Set-Cookie` is audited, not just the first.
 
 ## 🔎 What it checks
 
@@ -52,6 +62,12 @@ Every finding is tagged with its **OWASP Top 10 (2021)** category.
 | Reflected params | XSS candidate points (which chars survive raw) | A03 | active |
 | SQL injection | error-based detection across every parameter | A03 | active |
 | Open redirect | unvalidated `url`/`next`/`redirect` params | A01 | active |
+| Path traversal | file-like params returning an OS-file signature (read-only check) | A01 | active |
+| Auth diff | private-looking paths identical with and without credentials (`--cookie`/`--header`) | A01 | active |
+| GraphQL | introspection enabled, IDE exposed | A05 | active |
+| JWT | `alg=none`, missing `exp` in tokens seen in responses and cookies | A02/A07 | passive |
+| SSRF leads | params that look like server-side fetches (name-based, no internal payloads) | A10 | passive |
+| robots / security.txt | sensitive paths in `robots.txt`, missing disclosure contact | A05 | active |
 
 ### OWASP Top 10 (2021) coverage
 
@@ -60,10 +76,12 @@ Every finding is tagged with its **OWASP Top 10 (2021)** category.
 | **A01** | Broken Access Control | open redirect |
 | **A02** | Cryptographic Failures | TLS/SSL audit, leaked secrets |
 | **A03** | Injection | SQLi (error-based), reflected XSS |
-| **A05** | Security Misconfiguration | headers, cookies, methods, CORS, sensitive files, AXFR |
+| **A05** | Security Misconfiguration | headers, cookies, methods, CORS, sensitive files, AXFR, GraphQL introspection, robots.txt |
 | **A06** | Vulnerable Components | tech/version disclosure |
+| **A07** | Identification & Auth Failures *(leads)* | JWT `alg=none` / no expiry |
+| **A10** | Server-Side Request Forgery *(leads)* | SSRF-parameter names |
 
-A04/A07–A10 need manual or authenticated testing and are intentionally out of scope for an unauthenticated scanner — nexascan flags the evidence a human then confirms.
+A04, A08 and A09 need manual review, and A07/A10 are covered only as leads (nexascan never replays tokens or sends internal-address payloads). nexascan flags the evidence a human then confirms.
 
 ## ⚡ Install
 
@@ -87,7 +105,39 @@ python3 nexascan.py https://app.example.com/ \
     -o acme-report --yes-authorized
 ```
 
-Outputs `acme-report.json` (automation) and `acme-report.html` (shareable, dark-themed).
+```bash
+# Authenticated scan (credentials go to in-scope hosts only), throttled to 10 req/s
+python3 nexascan.py https://app.example.com/ --scope example.com \
+    --cookie "session=..." --header "Authorization: Bearer ..." \
+    --threads 20 --rate-limit 10 --yes-authorized
+
+# CI: fail the build on HIGH+, upload SARIF to GitHub code scanning
+python3 nexascan.py https://staging.example.com/ --scope example.com \
+    --sarif --markdown --fail-on high -o scan --yes-authorized
+
+# Also run per-host checks on discovered live subdomains
+python3 nexascan.py example.com --all-hosts --max-hosts 25 --yes-authorized
+```
+
+Outputs `acme-report.json` (automation) and `acme-report.html` (shareable, dark-themed); add `--sarif` / `--markdown` for `.sarif` / `.md`.
+
+<details><summary><b>All options</b></summary>
+
+| Flag | Purpose |
+|---|---|
+| `--scope a.com,b.com` | in-scope host suffixes (default: target's registrable domain / the IP itself) |
+| `--cookie`, `--header 'Name: value'` | credentials for authenticated scans (in-scope hosts only) |
+| `--threads N`, `--rate-limit RPS` | concurrency and global request rate |
+| `--urls file`, `--no-crawl` | extra URLs for parameter/auth checks; disable landing-page link discovery |
+| `--axfr`, `--no-ports`, `--no-subdomains` | DNS zone transfer attempt; skip port scan; skip CT/DNS/takeover recon |
+| `--all-hosts`, `--max-hosts N` | per-host checks on discovered live subdomains |
+| `-o name`, `--sarif`, `--markdown` | report basename and extra formats |
+| `--fail-on critical\|high\|medium\|low` | exit 1 if a finding at/above that severity exists |
+| `-q`, `--version`, `--yes-authorized` | quiet; version; required confirmation for active checks |
+
+</details>
+
+Run the scope-safety tests with `python3 -m unittest discover -s tests -v`.
 
 > nexascan runs **active** checks — it requires `--yes-authorized`. Every module validates each host against `--scope` and **hard-aborts anything out of scope**; scope safety is in the code, not a disclaimer.
 

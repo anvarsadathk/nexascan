@@ -1,3 +1,4 @@
+# optional extra URLs for the parameter / auth checks
 http://127.0.0.1:8765/search?q=a
 http://127.0.0.1:8765/item?id=1
 http://127.0.0.1:8765/go?next=/
