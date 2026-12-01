@@ -27,6 +27,11 @@ Bug hunters and pentesters lose hours stitching together subdomain tools, port s
 
 > **Detection, not exploitation.** nexascan surfaces findings and candidate issues. It never weaponizes, exploits, or persists anything.
 
+<p align="center">
+  <img src="docs/demo.gif" alt="nexascan scanning a local intentionally-vulnerable lab server" width="800">
+  <br><sub>Real run against a local intentionally-vulnerable lab server (<a href="docs/lab">docs/lab</a>).</sub>
+</p>
+
 ## 🔎 What it checks
 
 Every finding is tagged with its **OWASP Top 10 (2021)** category.
