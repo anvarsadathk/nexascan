@@ -16,7 +16,14 @@
 
 ---
 
-`nexascan` chains passive recon and active web checks into a **single pass**, enforces **scope on every host it touches**, and produces one clean report you can hand to a client or triage from. It's the orchestrator that ties the [NexaSEC Recon toolkit](https://github.com/anvarsadathk/nexasec-recon) together.
+Bug hunters and pentesters lose hours stitching together subdomain tools, port scanners, header checkers and secret finders, then hand-sort the noise and risk straying out of scope. **`nexascan` runs the whole first-pass web recon sweep in one command, refuses to touch any host outside your scope, and gives you one report ranked by severity and mapped to OWASP Top 10 (2021).** It's also the orchestrator that ties the [NexaSEC Recon toolkit](https://github.com/anvarsadathk/nexasec-recon) together.
+
+- **Passive + active in one pass:** Certificate Transparency subdomains, DNS and zone-transfer (AXFR) exposure, subdomain takeover candidates, exposed database and admin services.
+- **Web checks that matter:** TLS/SSL audit, security headers, cookie flags, dangerous HTTP methods, exposed `.git` / `.env` / backups / Swagger / Actuator, CORS misconfigurations, secrets in JavaScript.
+- **Injection leads:** reflected-parameter (XSS candidate) analysis, error-based SQLi detection, open redirects.
+- **Scope enforced on every host:** each module checks every host against `--scope` and aborts anything out of scope. Active checks require an explicit `--yes-authorized`.
+- **Reports you can hand over:** console summary, JSON for automation, dark-themed HTML for sharing, all severity-ranked and OWASP-tagged.
+- **Stdlib-only core:** Python 3.8+, nothing to install for the main scan.
 
 > **Detection, not exploitation.** nexascan surfaces findings and candidate issues. It never weaponizes, exploits, or persists anything.
 
